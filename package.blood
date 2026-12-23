@@ -1,0 +1,11 @@
+Package {
+    name: "vampire"
+    version: "0.1.0"
+    entry: "vampire.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bpm", source: .Path { path: "vendor/bpm" }, allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

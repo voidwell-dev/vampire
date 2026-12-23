@@ -1,0 +1,120 @@
+namespace vampire
+
+/// Find development processes, review long-running jobs and see who owns a TCP port.
+/// Starts a live terminal monitor, or prints a snapshot when piped.
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(positional: true, value_name: "PORT", help: "Find the process listening on this exact TCP port") port: Option<str>
+    @cli.Command(help: "Print one plain-text snapshot") once: bool
+    @cli.Command(help: "Print a JSON snapshot without command arguments") json: bool
+    @cli.Command(help: "Show dev jobs with parent PID 1, age >= 8h or RSS >= 1 GiB") review: bool
+    @cli.Command(help: "Show your TCP listeners, with other apps marked read only") ports: bool
+    @cli.Command(default: "", value_name: "TEXT", help: "Match tool, process, directory, PID or port") filter: str
+    @cli.Command(help: "Explore a sample session with signals disabled") demo: bool
+}
+
+priv fn memory(bytes: u64) -> str {
+    if bytes >= 1_073_741_824 { return "${bpm.tenths_str((bytes * 10 + 536870912) / 1073741824)} GiB" }
+    if bytes >= 1048576 { return "${(bytes + 524288) / 1048576} MiB" }
+    "${bytes / 1024} KiB"
+}
+
+priv fn ports_text(j: Job) -> str {
+    if j.ports.is_empty() { return "—" }
+    std.text.join(["$port" for port in j.ports], ",")
+}
+
+priv fn project(j: Job) -> str {
+    if j.cwd.is_empty() { return "—" }
+    std.path.file_name(j.cwd) ?? j.cwd.clone()
+}
+
+priv fn plain(s: State) -> str {
+    let out = std.bytes.Bytes.new()
+    if s.demo { out.push_str("DEMO · sample processes only\n") }
+    let tool_width: u64 = 16
+    let tcp_width: u64 = 8
+    for i in s.rows {
+        tool_width = std.num.max(tool_width, title(s.jobs[i]).str_width())
+        tcp_width = std.num.max(tcp_width, ports_text(s.jobs[i]).str_width())
+    }
+    out.push_str("    PID        RSS     AGE  ")
+    bpm.push_pad(mut out, "TOOL", tool_width + 2, false)
+    bpm.push_pad(mut out, "TCP", tcp_width + 2, false)
+    out.push_str("PROJECT / REVIEW\n")
+    for i in s.rows {
+        let j = s.jobs[i]
+        bpm.push_pad(mut out, "${j.pid}", 7, true)
+        bpm.push_pad(mut out, memory(j.rss_bytes), 11, true)
+        bpm.push_pad(mut out, bpm.age_str(j.age_secs), 8, true)
+        out.push_str("  ")
+        bpm.push_pad(mut out, title(j), tool_width + 2, false)
+        bpm.push_pad(mut out, ports_text(j), tcp_width + 2, false)
+        out.push_str(project(j))
+        for reason in j.review { out.push_str(" · $reason") }
+        if !j.protected_reason.is_empty() { out.push_str(" · read only") }
+        out.push_byte('\n')
+    }
+    if s.rows.is_empty() { out.push_str("${empty_text(s)}\n") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn output(text: str) -> u8 needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(text) ?? return 1
+    0
+}
+
+priv fn run(c: Cli, uid: u32, own: u32) -> u8
+    needs { bpm.procs.Procs, std.sys.Env, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let s = State {
+        tab: if c.review { .Review } else if c.ports { .Ports } else { .Dev },
+        query: terminal.sanitize_visible(c.filter), demo: c.demo,
+        home: if c.demo { "/Users/demo" } else { terminal.sanitize_visible(std.sys.Env.var("HOME") ?? "") },
+    }
+    try { reload(mut s, uid, own)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("vampire: process scan failed ($kind)")
+            return 1
+        },
+    }
+    if c.json {
+        let selected = [s.jobs[i].clone() for i in s.rows]
+        return output("${std.json.encode(selected)}\n")
+    }
+    if c.once || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        return output(plain(s))
+    }
+    interactive(mut s, uid, own)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+        std.sys.Process.ignore_sigpipe()
+        let c = try { cli.parse_versioned<Cli>("vampire", "vampire 0.1.0", std.os.args())? } catch {
+            u => return match u.kind {
+                .Help { .. } | .Version | .Completion { .. } => output(u.message),
+                .Error { .. } => { std.sys.Stdio.eprintln(cli.show(move u)); 2 },
+            },
+        }
+        if c.port is .Some(text) {
+            let port = std.num.parse_u64(text) ?? 0
+            if port == 0 || port > 65535 || c.review || !c.filter.is_empty() {
+                std.sys.Stdio.eprintln("vampire: PORT must be 1–65535 and cannot be combined with --review or --filter")
+                return 2
+            }
+            c.ports = true
+            c.filter = ":$port"
+        }
+        if c.review && c.ports {
+            std.sys.Stdio.eprintln("vampire: choose either --review or --ports")
+            return 2
+        }
+        if c.demo { return provide { Demo } { run(c, DEMO_UID, DEMO_PID) } }
+        let .Some(uid) = std.os.current_euid() else {
+            std.sys.Stdio.eprintln("vampire: requires macOS or Linux")
+            return 2
+        }
+        provide { bpm.procs.DarwinProcSys, bpm.procs.SystemProcs } { run(c, uid, std.os.current_pid()) }
+    }
+}

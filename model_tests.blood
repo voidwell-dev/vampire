@@ -1,0 +1,145 @@
+namespace vampire
+
+test "JS entry points count, arbitrary mentions do not" {
+    assert tool_for("node", ["node", "/repo/node_modules/.bin/vite", "--host"]) == "Vite"
+    assert tool_for("bun", ["bun", "run", "next", "dev"]) == "Next.js"
+    assert tool_for("node", ["node", "-e", "vite"]) == "Node.js"
+    assert tool_for("zsh", ["zsh", "-c", "codex"]) == ""
+    assert tool_for("Google Chrome", ["Chrome"]) == ""
+    assert tool_for("Google Chrome", ["Chrome", "--headless=new"]) == "Headless"
+}
+
+test "review rules are inclusive and leave ordinary processes alone" {
+    assert findings(42, 28799, 1073741823).is_empty()
+    assert findings(1, 28800, 1073741824).len() == 3
+}
+
+test "IPv4 and IPv6 can share one port, UDP is not a TCP listener" {
+    let d = bpm.procs.Detail { listening: [
+        bpm.procs.Socket { proto: .Tcp, addr: "127.0.0.1:3000", inode: 1 },
+        bpm.procs.Socket { proto: .Tcp6, addr: "[::1]:3000", inode: 2 },
+        bpm.procs.Socket { proto: .Udp, addr: "127.0.0.1:5353", inode: 3 },
+    ] }
+    let (ports, addrs) = tcp(d)
+    assert ports.len() == 1 && ports[0] == 3000
+    assert addrs.len() == 2
+}
+
+test "dashboard pins the highlighted process across sorting and keeps only visible marks" {
+    provide { Demo } {
+        let s = State { demo: true }
+        reload(mut s, DEMO_UID, DEMO_PID)?
+        assert s.jobs[s.rows[0]].pid == 18422
+        toggle_mark(mut s)
+        let keep = current(s)
+        s.sort = .Name
+        update_rows(mut s, keep)
+        assert current(s) == keep
+        assert s.marks.len() == 1
+        let g = terminal.new_grid(100, 25)
+        let (rss, marked, high) = totals(s)
+        masthead(mut g, s, rss, marked)
+        draw_list(mut g, s, high)
+        s.query = "5173"
+        update_rows(mut s, .None)
+        assert s.marks.is_empty()
+        assert s.rows.len() == 1
+        assert s.jobs[s.rows[0]].tool == "Vite"
+    }
+}
+
+test "a sub-second PID reuse cannot inherit a mark, an inspector or a stop request" {
+    provide { Demo } {
+        let s = State { tab: .Ports, query: ":3000" }
+        reload(mut s, DEMO_UID, DEMO_PID)?
+        assert s.rows.len() == 1
+        toggle_mark(mut s)
+        s.mode = .Inspect
+        let id = current(s)
+        let before = s.jobs[s.rows[0]].clone()
+        let snap = bpm.procs.Procs.read()?
+        assert can_stop(before, snap, DEMO_UID, DEMO_PID)
+        for p in mut snap.procs {
+            if p.pid == before.pid { p.start_usec += 1 }
+        }
+        assert !can_stop(before, snap, DEMO_UID, DEMO_PID)
+        s.jobs = collect(snap, DEMO_UID, DEMO_PID)
+        update_rows(mut s, id)
+        assert s.marks.is_empty()
+        assert s.mode is .List
+        assert current(s) != id
+    }
+}
+
+test "signal eligibility is rechecked for owner, program and ancestry" {
+    provide { Demo } {
+        let snap = bpm.procs.Procs.read()?
+        let jobs = collect(snap, DEMO_UID, DEMO_PID)
+        let j = for job in jobs { if job.pid == 18422 { break job.clone() } } else { fail std.NotFound {} }
+        assert !can_stop(j, snap, DEMO_UID, 18439)
+        assert !can_stop(j, snap, DEMO_UID, j.pid)
+        assert !can_stop(j, snap, 0, DEMO_PID)
+        for p in mut snap.procs {
+            if p.pid == j.pid { p.ruid += 1 }
+        }
+        assert !can_stop(j, snap, DEMO_UID, DEMO_PID)
+        for p in mut snap.procs {
+            if p.pid == j.pid { p.ruid = DEMO_UID; p.name = "zsh" }
+        }
+        assert !can_stop(j, snap, DEMO_UID, DEMO_PID)
+    }
+}
+
+test "other listeners are inspectable but cannot be marked or signaled" {
+    provide { Demo } {
+        let s = State { tab: .Ports, query: ":7000" }
+        reload(mut s, DEMO_UID, DEMO_PID)?
+        assert s.rows.len() == 1 && s.jobs[s.rows[0]].name == "Music"
+        toggle_mark(mut s)
+        confirm(mut s)
+        assert s.targets.is_empty() && s.marks.is_empty()
+        assert s.mode is .List && s.message.contains("Read only")
+        s.query = ":700"
+        update_rows(mut s, .None)
+        assert s.rows.is_empty()
+    }
+}
+
+test "only marked PIDs enter the confirmation, which needs its own visible keypress" {
+    provide { Demo } {
+        let s = State { demo: true }
+        reload(mut s, DEMO_UID, DEMO_PID)?
+        toggle_mark(mut s)
+        navigate(mut s, 1)
+        toggle_mark(mut s)
+        navigate(mut s, 1)
+        confirm(mut s)
+        assert s.targets.len() == 2 && s.targets[1] != s.rows[s.cursor]
+        let yes = terminal.Event.Key { code: 'y', mods: 0, kind: terminal.KEY_PRESS }
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
+        assert handle(mut s, yes, 80, 24, false) == .Stay
+        assert handle(mut s, yes, 40, 10, true) == .Stay
+        assert handle(mut s, enter, 80, 24, true) == .Stay
+        assert handle(mut s, yes, 80, 24, true) == .Send
+        assert send_confirmed(s, DEMO_UID, DEMO_PID).contains("no signals")
+        s.demo = false
+        // This provider simulates targets disappearing during the final start-time check.
+        assert send_confirmed(s, DEMO_UID, DEMO_PID).contains("2 changed or gone")
+    }
+}
+
+test "terminal controls from process names stay inert in snapshots and process trees" {
+    provide { Demo } {
+        let snap = bpm.procs.Procs.read()?
+        for p in mut snap.procs {
+            if p.pid == 624 || p.pid == 81 { p.name = "unsafe\x1b[2J\nname" }
+        }
+        let s = State { tab: .Ports, jobs: collect(snap, DEMO_UID, DEMO_PID) }
+        update_rows(mut s, .None)
+        assert !plain(s).contains("\x1b")
+        for j in s.jobs {
+            assert !terminal.has_term_hazard(j.name)
+            for parent in j.parents { assert !terminal.has_term_hazard(parent) }
+        }
+    }
+}

@@ -1,0 +1,62 @@
+namespace vampire
+
+// The demo runs the real scanner and views against a fixed process table.
+// This provider has no access to the host signal service.
+priv const DEMO_NOW: i64 = 1_800_000_000
+priv const DEMO_UID: u32 = 501
+priv const DEMO_PID: u32 = 9000
+
+priv fn sample(pid: u32, parent: u32, name: str, mib: u64, age: i64, move args: Vec<str>) -> bpm.procs.Proc {
+    bpm.procs.Proc {
+        pid, ppid: parent, uid: DEMO_UID, ruid: DEMO_UID, kind: .User, state: .Sleeping,
+        threads: 1, cpu_ns: 0, rss_bytes: mib * 1048576, start_unix: DEMO_NOW - age,
+        name: name.clone(), args,
+    }
+}
+
+priv layer Demo: bpm.procs.Procs {
+    fn read() -> bpm.procs.Reading fails { std.sys.IoError } {
+        bpm.procs.Reading {
+            taken_ns: 0, now_unix: DEMO_NOW, ncpu: 8, mem_total: 17179869184, mem_available: .None,
+            load: .None, boot_unix: DEMO_NOW - 500000,
+            procs: [
+                sample(80, 1, "Terminal", 50, 380000, []),
+                sample(81, 80, "zsh", 4, 370000, []),
+                sample(DEMO_PID, 81, "vampire", 3, 1, []),
+                sample(18422, 1, "node", 1832, 265000, ["node", "node_modules/.bin/next", "dev"]),
+                sample(18439, 18422, "node", 248, 264996, ["node", "worker.js"]),
+                sample(29811, 1, "codex", 892, 52000, ["codex"]),
+                sample(31209, 81, "bun", 576, 3820, ["bun", "run", "vite"]),
+                sample(40122, 1, "Chromium", 450, 12700, ["chromium", "--headless"]),
+                sample(33020, 81, "claude", 336, 2280, ["claude"]),
+                sample(22118, 81, "python3", 204, 7200, ["python3", "-m", "http.server"]),
+                sample(32102, 31209, "esbuild", 48, 3818, []),
+                sample(8181, 81, "bun", 32, 18, ["bun", "api.ts"]),
+                sample(624, 1, "Music", 78, 41000, []),
+            ],
+        }
+    }
+    fn detail(pid: u32) -> bpm.procs.Detail {
+        let project = match pid {
+            18422 | 18439 => "storefront",
+            29811 | 33020 => "blood",
+            31209 | 32102 => "dashboard",
+            40122 => "browser-tests",
+            22118 => "docs",
+            _ => "vampire",
+        }
+        let port: u64 = match pid {
+            18422 => 3000, 31209 => 5173, 22118 => 8000, 8181 => 4000, 624 => 7000, _ => 0,
+        }
+        let d = bpm.procs.Detail { cwd: .Some("/Users/demo/code/$project") }
+        if port != 0 {
+            d.listening.push(bpm.procs.Socket { proto: .Tcp, addr: "127.0.0.1:$port", inode: 1 })
+        }
+        d
+    }
+    fn users() -> Map<u64, str> { Map.new() }
+    fn start_time(_pid: u32) -> Option<bpm.procs.StartTime> { .None }
+    fn signal(_pid: u32, _sig: bpm.procs.Signal) fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EPERM }
+    }
+}

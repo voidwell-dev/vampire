@@ -1,0 +1,10 @@
+.blood/
+.DS_Store
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/vampire

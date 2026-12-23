@@ -1,0 +1,102 @@
+namespace vampire
+
+@derive(Copy, Eq, Show)
+priv enum Action { Stay, Refresh, Send, Quit }
+
+priv fn navigate(mut s: State, delta: i64) {
+    if s.mode is .Inspect | .Confirm | .Help {
+        s.offset = std.num.max(0i64, s.offset.to_i64() + delta).to_u64()
+    } else {
+        let last = std.u64.saturating_sub(s.rows.len(), 1)
+        s.cursor = std.num.clamp(s.cursor.to_i64() + delta, 0i64, last.to_i64()).to_u64()
+    }
+}
+
+priv fn find_key(mut s: State, code: u32) {
+    if code == terminal.KEY_ENTER { s.mode = .List; return }
+    if code == terminal.KEY_ESCAPE { s.query = ""; s.mode = .List }
+    else if code == terminal.KEY_BACKSPACE {
+        let cut = s.query.floor_char_boundary(std.u64.saturating_sub(s.query.len(), 1))
+        s.query = s.query[0..cut].clone()
+    } else if code >= 32 && code < 0x110000 && (code < 0xe000 || code > 0xf8ff)
+        && !terminal.is_term_hazard(code) && s.query.len() < 256 {
+        if std.text.Char.check(code) is .Some(c) { s.query.push_char(c) }
+    } else { return }
+    s.cursor = 0
+    update_rows(mut s, .None)
+}
+
+priv fn mouse(mut s: State, w: u64, h: u64, kind: u8, button: u8, col: u64, row: u64) {
+    if kind == terminal.MOUSE_SCROLL_UP { navigate(mut s, -2) }
+    if kind == terminal.MOUSE_SCROLL_DOWN { navigate(mut s, 2) }
+    if kind != terminal.MOUSE_PRESS || button != 0 || !(s.mode is .List) { return }
+    let top = list_y(w, h)
+    if row >= top && row < top + page_size(w, h) {
+        let pos = s.top + row - top
+        if pos < s.rows.len() {
+            s.cursor = pos
+            if col <= 3 { toggle_mark(mut s) }
+        }
+    } else if row == tab_y(w, h) {
+        let x: u64 = 1
+        for tab in TABS {
+            let len = tab_text(s, tab, w < 66).len()
+            if col >= x && col < x + len { change_tab(mut s, tab); return }
+            x += len + 1
+        }
+    }
+}
+
+priv fn handle(mut s: State, ev: terminal.Event, w: u64, h: u64, confirm_visible: bool) -> Action {
+    if ev is .Mouse { kind, button, col, row, .. } {
+        if !small(w, h) { mouse(mut s, w, h, kind, button, col.to_u64(), row.to_u64()) }
+        return .Stay
+    }
+    let .Key { code, mods, kind, .. } = ev else { return .Stay }
+    if kind == terminal.KEY_RELEASE { return .Stay }
+    if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3) { return .Quit }
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_SUPER | terminal.MOD_ALT)) != 0 { return .Stay }
+    s.message = ""
+    if small(w, h) {
+        if code == 'q' { return .Quit }
+        if code == terminal.KEY_ESCAPE { s.mode = .List; s.targets.clear() }
+        return .Stay
+    }
+    if s.mode is .Find { find_key(mut s, code); return .Stay }
+    if code == 'q' { return .Quit }
+    let panel = !(s.mode is .List)
+    let page = if panel { panel_height(w, h) } else { page_size(w, h) }
+    if code == terminal.KEY_UP { navigate(mut s, -1) }
+    else if code == terminal.KEY_DOWN { navigate(mut s, 1) }
+    else if code == terminal.KEY_PAGE_UP { navigate(mut s, -page.to_i64()) }
+    else if code == terminal.KEY_PAGE_DOWN { navigate(mut s, page.to_i64()) }
+    else if code == terminal.KEY_HOME || code == 'g' { navigate(mut s, -1_000_000) }
+    else if code == terminal.KEY_END || code == 'G' { navigate(mut s, 1_000_000) }
+    else if panel {
+        if s.mode is .Confirm && code == 'y' && kind == terminal.KEY_PRESS && confirm_visible {
+            return .Send
+        }
+        if code == terminal.KEY_ESCAPE || code == 'n' || (code == terminal.KEY_ENTER && !(s.mode is .Confirm)) || code == '?' {
+            s.mode = .List
+            s.targets.clear()
+        }
+    } else if code == terminal.KEY_ESCAPE {
+        if !s.marks.is_empty() { s.marks.clear() }
+        else if !s.query.is_empty() { s.query = ""; update_rows(mut s, .None) }
+    } else if code == '1' { change_tab(mut s, .Dev) }
+    else if code == '2' { change_tab(mut s, .Review) }
+    else if code == '3' { change_tab(mut s, .Ports) }
+    else if code == terminal.KEY_TAB {
+        change_tab(mut s, match s.tab { .Dev => .Review, .Review => .Ports, .Ports => .Dev })
+    } else if code == '/' { s.mode = .Find }
+    else if code == 's' {
+        let keep = current(s)
+        s.sort = match s.sort { .Memory => .Age, .Age => .Name, .Name => .Memory }
+        update_rows(mut s, keep)
+    } else if code == 'r' { return .Refresh }
+    else if code == ' ' { toggle_mark(mut s) }
+    else if code == 'k' && kind == terminal.KEY_PRESS { confirm(mut s) }
+    else if code == terminal.KEY_ENTER && !s.rows.is_empty() { s.mode = .Inspect; s.offset = 0 }
+    else if code == '?' { s.mode = .Help; s.offset = 0 }
+    .Stay
+}

@@ -1,0 +1,207 @@
+namespace vampire
+
+@derive(Copy, Eq, Show)
+priv enum Tab { Dev, Review, Ports }
+
+@derive(Copy, Eq, Show)
+priv enum Sort { Memory, Age, Name }
+
+@derive(Copy, Eq, Show)
+priv enum Mode { List, Find, Inspect, Confirm, Help }
+
+priv struct State {
+    jobs: Vec<Job> = []
+    taken_ns: u64 = 0
+    rows: Vec<u64> = []
+    tab: Tab = .Dev
+    sort: Sort = .Memory
+    query: str = ""
+    cursor: u64 = 0
+    top: u64 = 0
+    marks: Vec<Id> = []
+    mode: Mode = .List
+    offset: u64 = 0
+    // The confirmation page freezes the snapshot. These are indices into that exact snapshot.
+    targets: Vec<u64> = []
+    message: str = ""
+    demo: bool = false
+    home: str = ""
+}
+
+priv fn belongs(j: Job, tab: Tab) -> bool {
+    match tab {
+        .Dev => !j.tool.is_empty(),
+        .Review => !j.review.is_empty(),
+        .Ports => !j.ports.is_empty(),
+    }
+}
+
+priv fn title(j: Job) -> str {
+    if j.tool.is_empty() { j.name.clone() } else { j.tool.clone() }
+}
+
+priv fn empty_text(s: State) -> str {
+    if s.tab is .Ports && s.query.starts_with(":") {
+        let port = std.num.parse_u64(s.query[1..s.query.len()]) ?? 0
+        if port > 0 && port <= 65535 { return "No visible TCP listener on port $port" }
+    }
+    if !s.query.is_empty() { return "No matches" }
+    match s.tab {
+        .Dev => "No recognized dev processes",
+        .Review => "No dev processes flagged for review",
+        .Ports => "No visible TCP listeners",
+    }
+}
+
+priv fn matches(j: Job, lower: str) -> bool {
+    if lower.starts_with(":") {
+        let port = std.num.parse_u64(lower[1..lower.len()]) ?? return false
+        return j.ports.contains(port)
+    }
+    lower.is_empty() || "${j.pid}".contains(lower) || std.text.lower(j.tool).contains(lower) ||
+        std.text.lower(j.name).contains(lower) || std.text.lower(j.cwd).contains(lower) ||
+        (for port in j.ports { if "$port".contains(lower) { break true } } else { false })
+}
+
+priv fn compare(a: Job, b: Job, sort: Sort) -> Ordering {
+    let order = match sort {
+        .Memory => b.rss_bytes.cmp(a.rss_bytes),
+        .Age => a.start_unix.cmp(b.start_unix),
+        .Name => std.text.lower(title(a)).cmp(std.text.lower(title(b))),
+    }
+    if order is .Equal { a.pid.cmp(b.pid) } else { order }
+}
+
+priv fn current(s: State) -> Option<Id> {
+    let i = s.rows.get(s.cursor) ?? return .None
+    .Some(identity(s.jobs[i]))
+}
+
+priv fn update_rows(mut s: State, keep: Option<Id>) {
+    let rows: Vec<u64> = []
+    let needle = std.text.lower(s.query)
+    for i in 0..s.jobs.len() {
+        if belongs(s.jobs[i], s.tab) && matches(s.jobs[i], needle) { rows.push(i) }
+    }
+    rows.sort_by { a, b => compare(s.jobs[a], s.jobs[b], s.sort) }
+    s.rows = rows
+    let marks: Vec<Id> = []
+    let found = false
+    for pos in 0..s.rows.len() {
+        let i = s.rows[pos]
+        let id = identity(s.jobs[i])
+        if keep == .Some(id) {
+            s.cursor = pos
+            found = true
+        }
+        if s.marks.contains(id) && s.jobs[i].protected_reason.is_empty() { marks.push(id) }
+    }
+    s.marks = marks
+    if !found {
+        if s.mode is .Inspect {
+            s.mode = .List
+            s.message = "That process left this view."
+        }
+        s.cursor = std.num.min(s.cursor, std.u64.saturating_sub(s.rows.len(), 1))
+    }
+}
+
+priv fn reload(mut s: State, uid: u32, own: u32) needs { bpm.procs.Procs } fails { std.sys.IoError } {
+    let keep = current(s)
+    let snap = bpm.procs.Procs.read()?
+    let fresh = collect(snap, uid, own)
+    if snap.taken_ns > s.taken_ns {
+        for j in mut fresh {
+            for prev in s.jobs {
+                if identity(prev) == identity(j) {
+                    j.cpu_tenths = .Some(bpm.procs.cpu_rate(prev.cpu_ns, j.cpu_ns, snap.taken_ns - s.taken_ns))
+                    break
+                }
+            }
+        }
+    }
+    s.jobs = fresh
+    s.taken_ns = snap.taken_ns
+    update_rows(mut s, keep)
+}
+
+priv fn change_tab(mut s: State, tab: Tab) {
+    s.tab = tab
+    s.cursor = 0
+    s.top = 0
+    s.marks.clear()
+    update_rows(mut s, .None)
+}
+
+priv fn toggle_mark(mut s: State) {
+    let .Some(id) = current(s) else { return }
+    let i = s.rows[s.cursor]
+    if !s.jobs[i].protected_reason.is_empty() {
+        s.message = "Read only · ${s.jobs[i].protected_reason}"
+        return
+    }
+    if s.marks.contains(id) {
+        s.marks.retain { x => x != id }
+    } else {
+        s.marks.push(id)
+    }
+}
+
+priv fn confirm(mut s: State) {
+    if s.rows.is_empty() { return }
+    s.targets.clear()
+    if s.marks.is_empty() {
+        let i = s.rows[s.cursor]
+        if !s.jobs[i].protected_reason.is_empty() {
+            s.message = "Read only · ${s.jobs[i].protected_reason}"
+            return
+        }
+        s.targets.push(i)
+    } else {
+        for i in s.rows {
+            if s.marks.contains(identity(s.jobs[i])) { s.targets.push(i) }
+        }
+    }
+    if s.targets.is_empty() { return }
+    s.mode = .Confirm
+    s.offset = 0
+}
+
+// Revalidate ownership, ancestry and the program after the user decides. Check
+// the kernel start time once more immediately before signaling each individual PID.
+priv fn can_stop(j: Job, snap: bpm.procs.Reading, uid: u32, own: u32) -> bool {
+    if uid == 0 || !j.protected_reason.is_empty() || j.tool.is_empty() { return false }
+    let chain = parent_chain(snap, own)
+    if chain.contains(j.pid) { return false }
+    for p in snap.procs {
+        if p.pid == j.pid {
+            return owned(p, uid, own) && p.start() == identity(j).start &&
+                terminal.sanitize_visible(p.name) == j.name && tool_for(p.name, p.args) == j.tool
+        }
+    }
+    false
+}
+
+priv fn send_confirmed(s: State, uid: u32, own: u32) -> str needs { bpm.procs.Procs } {
+    if s.demo { return "Demo · no signals sent" }
+    if !(s.mode is .Confirm) || s.targets.is_empty() { return "Nothing selected" }
+    let snap = bpm.procs.Procs.read() ?? return "Scan failed · no signals sent"
+    let sent: u64 = 0
+    let changed: u64 = 0
+    let failed: u64 = 0
+    for i in s.targets {
+        let j = s.jobs[i]
+        if !can_stop(j, snap, uid, own) || bpm.procs.Procs.start_time(j.pid) != .Some(identity(j).start) {
+            changed += 1
+            continue
+        }
+        match (try bpm.procs.Procs.signal(j.pid, .Term)) {
+            .Ok(_) => sent += 1,
+            .Err(_) => failed += 1,
+        }
+    }
+    let message = "SIGTERM sent to $sent"
+    if changed > 0 { message.push(" · $changed changed or gone") }
+    if failed > 0 { message.push(" · $failed failed") }
+    message
+}

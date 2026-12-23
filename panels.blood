@@ -1,0 +1,146 @@
+namespace vampire
+
+// Detail, help and confirmation share the same scrolling viewport.
+priv struct Line {
+    label: str = ""
+    value: str
+    fg: u32 = TEXT
+}
+
+priv fn details(j: Job, home: str) -> Vec<Line> {
+    let out: Vec<Line> = [
+        Line { label: "Process", value: "${j.name}  #${j.pid}    ${memory(j.rss_bytes)} RSS    ${bpm.age_str(j.age_secs)} old", fg: WHITE },
+        Line { label: "Directory", value: display_path(j.cwd, home) },
+        Line { label: "Binary", value: display_path(j.executable, home) },
+        Line { label: "Review", value: reason_text(j), fg: if j.review.is_empty() { MUTED } else { GOLD } },
+    ]
+    if j.cpu_tenths is .Some(t) { out.push(Line { label: "CPU", value: "${bpm.tenths_str(t)}% of one core", fg: MINT }) }
+    if j.listeners.is_empty() { out.push(Line { label: "TCP", value: "No visible listeners", fg: MUTED }) }
+    for i in 0..j.listeners.len() {
+        out.push(Line { label: if i == 0 { "TCP" } else { "" }, value: j.listeners[i].clone(), fg: MINT })
+    }
+    out.push(Line { value: "" })
+    let depth: u64 = 0
+    for i in 0..j.parents.len() {
+        let name = j.parents[j.parents.len() - i - 1]
+        out.push(Line { label: if i == 0 { "Ancestry" } else { "" }, value: "${"  ".repeat(depth)}╰─ $name", fg: MUTED })
+        depth += 1
+    }
+    if j.parents.is_empty() {
+        out.push(Line { label: "Parent", value: "PID ${j.ppid}", fg: MUTED })
+        depth += 1
+    }
+    let indent = "  ".repeat(depth)
+    out.push(Line { label: "Selected", value: "${indent}╰─ ${title(j)}  #${j.pid}", fg: RED })
+    for i in 0..j.children.len() {
+        let branch = if i + 1 == j.children.len() { "╰─" } else { "├─" }
+        out.push(Line { label: if i == 0 { "Children" } else { "" }, value: "$indent   $branch ${j.children[i]}" })
+    }
+    if j.children.is_empty() { out.push(Line { label: "Children", value: "None visible", fg: MUTED }) }
+    out
+}
+
+priv fn help_lines() -> Vec<Line> {
+    [
+        Line { label: "1 / 2 / 3", value: "Dev tools / review flags / TCP listeners" },
+        Line { label: "Tab", value: "Cycle between views" },
+        Line { label: "↑ ↓", value: "Move · PgUp / PgDn or g / G for longer lists" },
+        Line { label: "Enter", value: "Inspect directory, listeners and process family" },
+        Line { label: "/", value: "Filter by tool, path, PID or port · :3000 for an exact port" },
+        Line { label: "s", value: "Sort by RSS, age or name · r rescans now" },
+        Line { label: "Space", value: "Mark a process · Esc clears marks" },
+        Line { label: "k", value: "Review marked jobs or the current row before stopping" },
+        Line { label: "y / Esc", value: "Send SIGTERM / cancel · no automatic escalation" },
+        Line { label: "q", value: "Quit Vampire" },
+        Line { value: "" },
+        Line { label: "Review", value: "Parent PID 1, age ≥ 8h or RSS ≥ 1 GiB", fg: GOLD },
+        Line { label: "RSS", value: "Resident memory can be shared between processes." },
+        Line { label: "×", value: "Read only · other apps and Vampire's ancestors" },
+        Line { label: "●", value: "Marked · changing views clears marks" },
+    ]
+}
+
+priv fn panel_lines(s: State) -> Vec<Line> {
+    if s.mode is .Help { return help_lines() }
+    if s.mode is .Inspect && !s.rows.is_empty() { return details(s.jobs[s.rows[s.cursor]], s.home) }
+    let out: Vec<Line> = []
+    for i in s.targets {
+        let j = s.jobs[i]
+        out.push(Line { label: "#${j.pid}", value: "${title(j)}   ·   ${project(j)}   ·   ${memory(j.rss_bytes)}", fg: WHITE })
+    }
+    out
+}
+
+priv fn panel_height(w: u64, h: u64) -> u64 {
+    if small(w, h) { return 1 }
+    h - tab_y(w, h) - 4
+}
+
+priv fn wrap_lines(lines: Vec<Line>, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for line in lines {
+        let at: u64 = 0
+        loop {
+            let part = ui.tokens.wrap_break(line.value, at, line.value.len(), width)
+            out.push(Line {
+                label: if at == 0 { line.label.clone() } else { "" },
+                value: line.value[at..part.end].clone(), fg: line.fg,
+            })
+            if part.next >= line.value.len() { break }
+            at = part.next
+        }
+    }
+    out
+}
+
+priv fn draw_panel(mut g: terminal.Grid, s: State, lines: Vec<Line>) {
+    let w = g.cols
+    let h = g.rows
+    let y = tab_y(w, h)
+    let page = panel_height(w, h)
+    let end = std.num.min(lines.len(), s.offset + page)
+    let title = match s.mode {
+        .Help => "Keyboard & review rules",
+        .Inspect => "Inspect   /   ${title(s.jobs[s.rows[s.cursor]])}",
+        _ => if s.demo { "Simulate stopping ${s.targets.len()}?   DEMO" } else { "Send SIGTERM to ${s.targets.len()}?" },
+    }
+    put(mut g, 2, y, w - 15, title, if s.mode is .Confirm { RED } else { WHITE }, BASE, true)
+    if lines.len() > page { right(mut g, w - 2, y, 12, "${s.offset + 1}–$end/${lines.len()}", MUTED, BASE, false) }
+    for i in s.offset..end {
+        let row = y + 2 + i - s.offset
+        put(mut g, 2, row, 11, lines[i].label, MUTED, BASE, true)
+        let _ = terminal.put_str_fit(mut g, 15, row, w - 17, lines[i].value, ink(lines[i].fg, BASE, false), .Middle)
+    }
+    if s.mode is .Confirm {
+        let note = if s.demo { "Sample session · no signals will be sent." }
+            else { "Only listed PIDs · unsaved work may be lost." }
+        put(mut g, 2, h - 2, w - 4, note, GOLD, BASE, false)
+    }
+    band(mut g, h - 1, 1, PANEL)
+    let hint = if s.mode is .Confirm {
+        if s.demo { "y Simulate    Esc Cancel" } else { "y Send SIGTERM    Esc Cancel" }
+    } else { "↑↓ Scroll    Esc Back    q Quit" }
+    put(mut g, 2, h - 1, w - 4, hint, WHITE, PANEL, true)
+}
+
+priv fn draw(mut g: terminal.Grid, mut s: State) {
+    terminal.clear(mut g)
+    band(mut g, 0, g.rows, BASE)
+    if small(g.cols, g.rows) {
+        put(mut g, 0, 0, g.cols, "VAMPIRE · resize to 48×12 · q quits", RED, BASE, true)
+        return
+    }
+    let (rss, marked, high) = totals(s)
+    masthead(mut g, s, rss, marked)
+    if s.mode is .List | .Find {
+        let page = page_size(g.cols, g.rows)
+        let max_top = std.u64.saturating_sub(s.rows.len(), page)
+        s.top = std.num.min(s.top, std.num.min(s.cursor, max_top))
+        if s.cursor >= s.top + page { s.top = s.cursor + 1 - page }
+        draw_list(mut g, s, high)
+    } else {
+        let lines = wrap_lines(panel_lines(s), g.cols - 17)
+        s.offset = std.num.min(s.offset, std.u64.saturating_sub(lines.len(), panel_height(g.cols, g.rows)))
+        draw_panel(mut g, s, lines)
+    }
+}

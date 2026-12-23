@@ -1,0 +1,173 @@
+namespace vampire
+
+// The start time, including its sub-second component, distinguishes two uses of a PID.
+@derive(Copy, Eq, Show)
+priv struct Id {
+    pid: u32
+    start: bpm.procs.StartTime
+}
+
+@derive(std.Json)
+priv struct Job {
+    pid: u32
+    ppid: u32
+    start_unix: i64
+    start_usec: u32
+    name: str
+    tool: str
+    rss_bytes: u64
+    cpu_ns: u64
+    cpu_tenths: Option<u64> = .None
+    age_secs: u64
+    cwd: str
+    executable: str
+    ports: Vec<u64>
+    listeners: Vec<str>
+    review: Vec<str>
+    protected_reason: str
+    parents: Vec<str>
+    children: Vec<str>
+}
+
+priv fn identity(j: Job) -> Id {
+    Id { pid: j.pid, start: bpm.procs.StartTime { secs: j.start_unix, usec: j.start_usec } }
+}
+
+// Only match framework names in executable positions. A prompt, URL or source
+// file that happens to mention a dev tool shouldn't turn a shell into a target.
+priv fn js_tool(args: Vec<str>, fallback: str) -> str {
+    for i in 1..std.num.min(args.len(), 4) {
+        let arg = args[i]
+        if arg == "-e" || arg == "--eval" || arg == "-p" || arg == "--print" { break }
+        if arg.starts_with("-") || arg == "run" || arg == "x" { continue }
+        let file = std.path.file_name(arg) ?? ""
+        match file {
+            "vite" | "vite.js" => return "Vite",
+            "next" | "next-server" => return "Next.js",
+            "nuxt" | "nuxt.mjs" => return "Nuxt",
+            "astro" | "astro.js" => return "Astro",
+            "tsx" | "ts-node" => return "TypeScript",
+            "tsserver.js" => return "TS server",
+            "vitest" | "vitest.mjs" => return "Vitest",
+            "webpack" | "webpack.js" => return "Webpack",
+            "claude" => return "Claude Code",
+            "codex" | "codex.js" => return "Codex",
+            "npm-cli.js" => return "npm",
+            "pnpm" | "pnpm.cjs" => return "pnpm",
+            _ => break,
+        }
+    }
+    fallback.clone()
+}
+
+priv fn tool_for(name: str, args: Vec<str>) -> str {
+    let n = std.text.ascii_lower_str(name)
+    if n == "python" || n == "python3" || n.starts_with("python3.") {
+        if args.len() > 2 && args[1] == "-m" && args[2] == "http.server" { return "HTTP server" }
+        return "Python"
+    }
+    if n.contains("chrome") || n.contains("chromium") || n.contains("headless_shell") {
+        if n.contains("headless") { return "Headless" }
+        for arg in args {
+            if arg == "--headless" || arg.starts_with("--headless=") { return "Headless" }
+        }
+        return ""
+    }
+    match n {
+        "node" | "nodejs" => js_tool(args, "Node.js"),
+        "bun" | "bunx" => js_tool(args, "Bun"),
+        "next-server" | "next" => "Next.js",
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "agy" => "Antigravity",
+        "droid" => "Droid",
+        "opencode" => "OpenCode",
+        "gemini" => "Gemini",
+        "ruby" => "Ruby",
+        "java" => "Java",
+        "go" => "Go",
+        "cargo" => "Cargo",
+        "rust-analyzer" => "rust-analyzer",
+        "deno" | "npm" | "pnpm" | "yarn" | "esbuild" | "vite" | "tsx" | "uvicorn" |
+        "gunicorn" | "uv" | "php" | "rails" | "puma" | "dotnet" | "gopls" | "webpack" |
+        "cloudflared" | "ngrok" | "redis-server" | "wrangler" | "turbo" | "watchman" => n,
+        _ => "",
+    }
+}
+
+priv fn findings(ppid: u32, age: u64, rss: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if ppid == 1 { out.push("Parent PID 1") }
+    if age >= 8 * 3600 { out.push("8h+ old") }
+    if rss >= 1_073_741_824 { out.push("1 GiB+ RSS") }
+    out
+}
+
+priv fn tcp(d: bpm.procs.Detail) -> (Vec<u64>, Vec<str>) {
+    let ports: Vec<u64> = []
+    let listeners: Vec<str> = []
+    for sock in d.listening {
+        if !(sock.proto is .Tcp | .Tcp6) { continue }
+        let colon = sock.addr.rfind(":") ?? continue
+        let port = std.num.parse_u64(sock.addr[colon + 1..sock.addr.len()]) ?? continue
+        if port == 0 || port > 65535 { continue }
+        if !ports.contains(port) { ports.push(port) }
+        let addr = terminal.sanitize_visible(sock.addr)
+        if !listeners.contains(addr) { listeners.push(addr) }
+    }
+    ports.sort()
+    listeners.sort()
+    (ports, listeners)
+}
+
+priv fn owned(p: bpm.procs.Proc, uid: u32, own: u32) -> bool {
+    p.pid > 1 && p.pid != own && p.uid == uid && p.ruid == uid &&
+        p.kind is .User && !(p.state is .Zombie | .Dead) && p.start_unix > 0
+}
+
+priv fn parent_chain(snap: bpm.procs.Reading, pid: u32) -> Vec<u32> {
+    let chain: Vec<u32> = []
+    let next = pid
+    while next > 1 && !chain.contains(next) {
+        chain.push(next)
+        next = for p in snap.procs { if p.pid == next { break p.ppid } } else { 0 }
+    }
+    chain
+}
+
+priv fn peer(p: bpm.procs.Proc) -> str { "${terminal.sanitize_visible(p.name)}  #${p.pid}" }
+
+priv fn collect(snap: bpm.procs.Reading, uid: u32, own: u32) -> Vec<Job> needs { bpm.procs.Procs } {
+    let protected = parent_chain(snap, own)
+    let jobs: Vec<Job> = []
+    for p in snap.procs {
+        if !owned(p, uid, own) { continue }
+        let tool = tool_for(p.name, p.args)
+        let d = bpm.procs.Procs.detail(p.pid)
+        let (ports, listeners) = tcp(d)
+        if tool.is_empty() && ports.is_empty() { continue }
+        let age = if snap.now_unix > p.start_unix { (snap.now_unix - p.start_unix).to_u64() } else { 0u64 }
+        let parents: Vec<str> = []
+        for id in parent_chain(snap, p.ppid) {
+            for parent in snap.procs {
+                if parent.pid == id {
+                    parents.push(peer(parent))
+                    break
+                }
+            }
+        }
+        let children = [peer(child) for child in snap.procs if child.ppid == p.pid && child.uid == uid && child.pid != own]
+        let locked = if uid == 0 { "Root session" }
+            else if protected.contains(p.pid) { "Runs Vampire" }
+            else if tool.is_empty() { "Other listener" }
+            else { "" }
+        let review: Vec<str> = if tool.is_empty() { [] } else { findings(p.ppid, age, p.rss_bytes) }
+        jobs.push(Job {
+            pid: p.pid, ppid: p.ppid, start_unix: p.start_unix, start_usec: p.start_usec,
+            name: terminal.sanitize_visible(p.name), tool, rss_bytes: p.rss_bytes, cpu_ns: p.cpu_ns, age_secs: age,
+            cwd: terminal.sanitize_visible(d.cwd ?? ""), executable: terminal.sanitize_visible(d.exe ?? ""),
+            ports, listeners, review, protected_reason: locked, parents, children,
+        })
+    }
+    jobs
+}

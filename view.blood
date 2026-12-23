@@ -1,0 +1,235 @@
+namespace vampire
+
+priv const BASE: u32 = 0x111018
+priv const PANEL: u32 = 0x1c1a26
+priv const FOCUS: u32 = 0x442032
+priv const WHITE: u32 = 0xfff3ed
+priv const TEXT: u32 = 0xd6d3e4
+priv const MUTED: u32 = 0xa39fb8
+priv const RED: u32 = 0xff536f
+priv const GOLD: u32 = 0xffbe79
+priv const MINT: u32 = 0x78dfcb
+priv const LINE: u32 = 0x443b51
+
+priv fn ink(fg: u32, bg: u32, bold: bool) -> terminal.Style {
+    terminal.style_full(terminal.hex_color(fg), terminal.hex_color(bg),
+        if bold { terminal.ATTR_BOLD } else { terminal.ATTR_NONE })
+}
+
+priv fn band(mut g: terminal.Grid, y: u64, height: u64, bg: u32) {
+    terminal.fill_rect(mut g, terminal.rect(0, y, g.cols, height), std.text.Char(' '), ink(TEXT, bg, false))
+}
+
+priv fn put(mut g: terminal.Grid, x: u64, y: u64, width: u64, text: str, fg: u32, bg: u32, bold: bool) {
+    if x >= g.cols || y >= g.rows || width == 0 { return }
+    let _ = terminal.put_str_fit(mut g, x, y, std.num.min(width, g.cols - x), text, ink(fg, bg, bold), .Right)
+}
+
+priv fn right(mut g: terminal.Grid, end: u64, y: u64, width: u64, text: str, fg: u32, bg: u32, bold: bool) {
+    let size = std.num.min(width, text.str_width())
+    put(mut g, end - size, y, size, text, fg, bg, bold)
+}
+
+priv fn small(w: u64, h: u64) -> bool { w < 48 || h < 12 }
+priv fn compact(w: u64, h: u64) -> bool { w < 72 || h < 18 }
+priv fn tab_y(w: u64, h: u64) -> u64 { if compact(w, h) { 1 } else if h >= 22 { 5 } else { 4 } }
+priv fn list_y(w: u64, h: u64) -> u64 { tab_y(w, h) + 2 }
+priv fn page_size(w: u64, h: u64) -> u64 {
+    if small(w, h) { return 1 }
+    h - list_y(w, h) - (if compact(w, h) { 3 } else { 4 })
+}
+
+priv fn totals(s: State) -> (u64, u64, u64) {
+    let rss: u64 = 0
+    let marked: u64 = 0
+    let high: u64 = 1
+    for i in s.rows {
+        let n = s.jobs[i].rss_bytes
+        rss += n
+        high = std.num.max(high, n)
+        if s.marks.contains(identity(s.jobs[i])) { marked += n }
+    }
+    (rss, marked, high)
+}
+
+priv fn masthead(mut g: terminal.Grid, s: State, rss: u64, marked: u64) {
+    let w = g.cols
+    let live = if s.demo { "DEMO" } else if s.mode is .Confirm { "PAUSED" } else { "LIVE" }
+    let tint = if s.demo || s.mode is .Confirm { GOLD } else { MINT }
+    if compact(w, g.rows) {
+        band(mut g, 0, 1, PANEL)
+        put(mut g, 1, 0, 10, "VAMPIRE", RED, PANEL, true)
+        put(mut g, 10, 0, 8, live, tint, PANEL, true)
+        let label = if s.marks.is_empty() { "${memory(rss)} RSS" } else { "${s.marks.len()} marked · ${memory(marked)}" }
+        right(mut g, w - 1, 0, w - 19, label, WHITE, PANEL, true)
+        return
+    }
+    let y: u64 = if g.rows >= 22 { 1 } else { 0 }
+    band(mut g, 0, 3 + 2 * y, PANEL)
+    put(mut g, 2, y, 17, " ▄███▄ ▄ ▄ ▄███▄ ", RED, PANEL, true)
+    put(mut g, 2, y + 1, 17, "█▀▀▄█████████▄▀▀█", RED, PANEL, true)
+    put(mut g, 2, y + 2, 17, "     ▀█ ▀ █▀     ", RED, PANEL, true)
+    put(mut g, 22, y, 15, "V A M P I R E", WHITE, PANEL, true)
+    let status = if s.demo { "◆ DEMO" } else if s.mode is .Confirm { "Ⅱ PAUSED" } else { "● LIVE   2s" }
+    put(mut g, 22, y + 2, 15, status, tint, PANEL, true)
+    if w >= 90 {
+        right(mut g, w - 35, y, 14, "PROCESSES", MUTED, PANEL, false)
+        right(mut g, w - 35, y + 2, 14, "${s.rows.len()}", WHITE, PANEL, true)
+    }
+    right(mut g, w - 19, y, 14, "VISIBLE RSS", MUTED, PANEL, false)
+    right(mut g, w - 19, y + 2, 14, memory(rss), WHITE, PANEL, true)
+    if s.marks.is_empty() {
+        let review: u64 = 0
+        for i in s.rows { if !s.jobs[i].review.is_empty() { review += s.jobs[i].rss_bytes } }
+        right(mut g, w - 3, y, 14, "FLAGGED RSS", MUTED, PANEL, false)
+        right(mut g, w - 3, y + 2, 14, memory(review), if review == 0 { MUTED } else { GOLD }, PANEL, true)
+    } else {
+        right(mut g, w - 3, y, 14, "${s.marks.len()} MARKED", MUTED, PANEL, false)
+        right(mut g, w - 3, y + 2, 14, memory(marked), RED, PANEL, true)
+    }
+}
+
+priv fn tab_label(tab: Tab) -> str {
+    match tab { .Dev => "1 Dev", .Review => "2 Review", .Ports => "3 Ports" }
+}
+
+priv const TABS: [Tab; 3] = [.Dev, .Review, .Ports]
+
+priv fn tab_text(s: State, tab: Tab, tight: bool) -> str {
+    if tight { return " ${tab_label(tab)} " }
+    let count: u64 = 0
+    for j in s.jobs { if belongs(j, tab) { count += 1 } }
+    " ${tab_label(tab)}  $count "
+}
+
+priv fn tabs(mut g: terminal.Grid, s: State) {
+    let y = tab_y(g.cols, g.rows)
+    let tight = g.cols < 66
+    let x: u64 = 1
+    for tab in TABS {
+        let text = tab_text(s, tab, tight)
+        let on = tab == s.tab
+        put(mut g, x, y, text.len(), text, if on { BASE } else { MUTED }, if on { RED } else { BASE }, on)
+        x += text.len() + 1
+    }
+    let sort = match s.sort { .Memory => "RSS ↓", .Age => "Age ↓", .Name => "A–Z" }
+    let pos = if s.rows.is_empty() { 0u64 } else { s.cursor + 1 }
+    let desc = if !s.query.is_empty() { "/${s.query}  ·  $pos/${s.rows.len()}" }
+        else if tight { "$pos/${s.rows.len()}" } else { "s  $sort    $pos/${s.rows.len()}" }
+    right(mut g, g.cols - 2, y, std.u64.saturating_sub(g.cols, x + 2), desc, TEXT, BASE, false)
+}
+
+priv fn table_line(mut g: terminal.Grid, s: State, y: u64, pos: Option<u64>, high: u64) {
+    let w = g.cols
+    let note = w >= 92
+    let bars = w >= 106
+    let show_age = w >= 58
+    let show_project = w >= 70
+    let edge = if note { w - 18 } else { w - 2 }
+    let mem_end = if show_age { edge - 9 } else { edge }
+    let tcp_x = mem_end - (if bars { 32u64 } else { 21u64 })
+    let pid_end = tcp_x - 2
+    let name_width = if show_project { 14u64 } else { pid_end - 13 }
+    let project_width = std.u64.saturating_sub(pid_end, 30)
+    let .Some(k) = pos else {
+        band(mut g, y, 1, PANEL)
+        put(mut g, 5, y, name_width, "TOOL", MUTED, PANEL, true)
+        if show_project { put(mut g, 21, y, project_width, "PROJECT", MUTED, PANEL, true) }
+        right(mut g, pid_end, y, 7, "PID", MUTED, PANEL, true)
+        put(mut g, tcp_x, y, 9, "TCP PORT", MUTED, PANEL, true)
+        right(mut g, mem_end, y, 9, "RSS", MUTED, PANEL, true)
+        if show_age { right(mut g, edge, y, 7, "AGE", MUTED, PANEL, true) }
+        if note { put(mut g, w - 15, y, 14, "REVIEW", MUTED, PANEL, true) }
+        return
+    }
+    let j = s.jobs[s.rows[k]]
+    let selected = k == s.cursor
+    let marked = s.marks.contains(identity(j))
+    let locked = !j.protected_reason.is_empty()
+    let bg = if selected { FOCUS } else { BASE }
+    if selected {
+        band(mut g, y, 1, bg)
+        put(mut g, 1, y, 1, "▸", RED, bg, true)
+    }
+    let marker = if marked { "●" } else if locked { "×" } else { "○" }
+    put(mut g, 3, y, 1, marker, if marked { RED } else { MUTED }, bg, true)
+    put(mut g, 5, y, name_width, title(j), WHITE, bg, selected)
+    if show_project { put(mut g, 21, y, project_width, project(j), TEXT, bg, false) }
+    right(mut g, pid_end, y, 7, "${j.pid}", MUTED, bg, false)
+    let ports = if j.ports.len() > 1 { ":${j.ports[0]} +${j.ports.len() - 1}" }
+        else if j.ports.is_empty() { "—" } else { ":${j.ports[0]}" }
+    put(mut g, tcp_x, y, 10, ports, if j.ports.is_empty() { MUTED } else { MINT }, bg, false)
+    if bars {
+        let n = (j.rss_bytes * 9 + high - 1) / high
+        put(mut g, mem_end - 20, y, 9, "▰".repeat(n), RED, bg, false)
+        put(mut g, mem_end - 20 + n, y, 9 - n, "▱".repeat(9 - n), LINE, bg, false)
+    }
+    right(mut g, mem_end, y, 9, memory(j.rss_bytes), WHITE, bg, true)
+    if show_age { right(mut g, edge, y, 7, bpm.age_str(j.age_secs), TEXT, bg, false) }
+    if note {
+        let reason = if !j.review.is_empty() { j.review[0].clone() } else if locked { "Read only" } else { "—" }
+        put(mut g, w - 15, y, 14, reason, if j.review.is_empty() { MUTED } else { GOLD }, bg, false)
+    }
+}
+
+priv fn display_path(path: str, home: str) -> str {
+    if path.is_empty() { return "Unavailable" }
+    if !home.is_empty() {
+        if path == home { return "~" }
+        if path.starts_with("$home/") { return "~${path[home.len()..path.len()]}" }
+    }
+    path.clone()
+}
+
+priv fn reason_text(j: Job) -> str {
+    let parts = j.review.clone()
+    if !j.protected_reason.is_empty() { parts.push("Read only · ${j.protected_reason}") }
+    if parts.is_empty() { parts.push("No review flags") }
+    std.text.join(parts, "   ·   ")
+}
+
+priv fn footer(mut g: terminal.Grid, s: State) {
+    let w = g.cols
+    let y = g.rows - 1
+    band(mut g, y, 1, PANEL)
+    if s.mode is .Find {
+        put(mut g, 2, y, w - 18, "/ ${s.query}▏", WHITE, PANEL, true)
+        right(mut g, w - 2, y, 14, "↵ keep  esc ×", MUTED, PANEL, false)
+        return
+    }
+    if !s.message.is_empty() {
+        put(mut g, 2, y, w - 4, s.message, GOLD, PANEL, true)
+        return
+    }
+    let hints = if w >= 101 { "↑↓ Move    Space Mark    ↵ Inspect    k Stop    / Find    s Sort    r Refresh    ? Help    q Quit" }
+        else if w >= 71 { "↑↓ Move   Space Mark   ↵ Inspect   k Stop   / Find   ? Help   q Quit" }
+        else { "Space Mark  ↵ Open  k Stop  / Find  ?  q Quit" }
+    put(mut g, 1, y, w - 2, hints, TEXT, PANEL, false)
+}
+
+priv fn draw_list(mut g: terminal.Grid, s: State, high: u64) {
+    let w = g.cols
+    let h = g.rows
+    let y = list_y(w, h)
+    let page = page_size(w, h)
+    tabs(mut g, s)
+    table_line(mut g, s, y - 1, .None, high)
+    for k in s.top..std.num.min(s.top + page, s.rows.len()) {
+        table_line(mut g, s, y + k - s.top, .Some(k), high)
+    }
+    if s.rows.is_empty() {
+        let tip = if s.query.is_empty() { "1 Dev   2 Review   3 Ports   r Refresh" } else { "Esc clears the filter   ·   r Refresh" }
+        put(mut g, 3, y + 1, w - 6, empty_text(s), WHITE, BASE, true)
+        put(mut g, 3, y + 3, w - 6, tip, MUTED, BASE, false)
+    } else {
+        let j = s.jobs[s.rows[s.cursor]]
+        if !compact(w, h) { terminal.hline(mut g, 2, h - 4, w - 4, .Single, ink(LINE, BASE, false)) }
+        let detail = "${title(j)}  #${j.pid}  ·  ${display_path(j.cwd, s.home)}"
+        let cpu = match j.cpu_tenths { .Some(t) => "${bpm.tenths_str(t)}% CPU", .None => "" }
+        let room = if cpu.is_empty() { w - 4 } else { w - 19 }
+        let _ = terminal.put_str_fit(mut g, 2, h - 3, room, detail, ink(WHITE, BASE, true), .Middle)
+        right(mut g, w - 2, h - 3, 14, cpu, MINT, BASE, true)
+        put(mut g, 2, h - 2, w - 4, reason_text(j), if j.review.is_empty() { MUTED } else { GOLD }, BASE, false)
+    }
+    footer(mut g, s)
+}

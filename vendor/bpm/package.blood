@@ -1,0 +1,5 @@
+Package {
+    name: "bpm"
+    src: "."
+    ffi: Ffi { symbols: ["proc_listallpids", "proc_pidinfo", "proc_pidfdinfo", "proc_pidpath", "sysctl", "mach_timebase_info"] }
+}

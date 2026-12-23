@@ -1,0 +1,61 @@
+namespace vampire
+
+priv fn interactive(mut s: State, uid: u32, own: u32) -> u8
+    needs { bpm.procs.Procs, std.sys.Env, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let host = terminal.Host.open()
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("vampire: cannot open the terminal, try --once")
+        return 1
+    }
+    let size = host.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
+    let buf: [u8; 1024] = [0u8; 1024]
+    let next = host.now() + 2_000_000_000
+    let frame: u64 = 0
+    let quit = false
+    while !quit && host.is_tty() {
+        if host.now() >= next {
+            if !(s.mode is .Confirm) {
+                try { reload(mut s, uid, own)? } catch {
+                    std.sys.IoError { .. } => s.message = "Scan failed · showing previous data",
+                }
+            }
+            next = host.now() + 2_000_000_000
+        }
+        draw(mut screen.grid, mut s)
+        frame += 1
+        let n = screen.present(frame)
+        if !host.show(mut screen, n) { break }
+        // A pasted or buffered 'ky' must never skip past an unseen confirmation.
+        let visible = s.mode is .Confirm && !small(screen.grid.cols, screen.grid.rows)
+        let wait = screen.wait_deadline(next)
+        host.sync_input_deadline(screen.wait_deadline(0))
+        let got = host.read(wait, mut buf)
+        if got < 0 { break }
+        screen.keys_from_host(host)
+        let bytes: [u8] = buf[0..got.to_u64()]
+        loop {
+            let ev = screen.read_event(bytes)
+            if ev is .None { break }
+            let action = handle(mut s, ev, screen.grid.cols, screen.grid.rows, visible)
+            if !(s.mode is .Confirm) || ev is .Resize { .. } { visible = false }
+            match action {
+                .Stay => (),
+                .Quit => { quit = true; break },
+                .Refresh => next = 0,
+                .Send => {
+                    s.message = send_confirmed(s, uid, own)
+                    s.mode = .List
+                    s.targets.clear()
+                    s.marks.clear()
+                    visible = false
+                    next = host.now() + 250_000_000
+                },
+            }
+        }
+    }
+    let status = terminal.Host.close(move host)
+    if status == 0 { 0 } else { 1 }
+}
