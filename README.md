@@ -9,7 +9,7 @@ Find the process holding a port, inspect a forgotten dev server, or stop a headl
 Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and its [platform prerequisites](https://github.com/anomalyco/blood/tree/v0.0.19#get-started), then run the demo with sample data and signals disabled.
 
 ```sh
-git clone https://github.com/lucasbsartor/vampire.git
+git clone https://github.com/voidwell-dev/vampire.git
 cd vampire
 blood pkg fetch
 blood build -o ./vampire
