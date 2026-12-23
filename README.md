@@ -68,12 +68,14 @@ The interactive app and stop flow were tested on Apple Silicon macOS. On Linux A
 
 ```sh
 blood test
-blood check
+blood check vampire
 blood lint vampire
 ```
 
-The terminal renderer comes from Blood's `terminal` package. The process reader and number formatting come from [Anomaly's bpm](vendor/bpm/README.md). The native executable needs no background service.
+Name `vampire` when checking. A bare `blood check` also checks bpm's own executable entry point, which Blood 0.0.19 rejects when bpm is a dependency.
+
+The terminal renderer comes from Blood's `terminal` package. The process reader and number formatting come from [Anomaly's bpm](https://github.com/anomalyco/blood/tree/v0.0.19/apps/bpm), pinned in `package.lock`. The native executable needs no background service.
 
 ## License
 
-[MIT](LICENSE) © 2026 Lucas de Bona Sartor. The bundled bpm files retain [Anomaly's MIT license](vendor/bpm/LICENSE).
+[MIT](LICENSE) © 2026 Lucas de Bona Sartor. Blood's packages, including bpm, are under [Anomaly's MIT license](https://github.com/anomalyco/blood/blob/v0.0.19/LICENSE).

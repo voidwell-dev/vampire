@@ -4,7 +4,7 @@ Package {
     entry: "vampire.main"
     ffi: Ffi {}
     deps: [
-        Dep { name: "bpm", source: .Path { path: "vendor/bpm" }, allow_ffi: true }
+        Dep { name: "bpm", source: .Blood, caps: [.Clock, .Env, .Fs, .Process], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
     ]

@@ -1,1 +1,5 @@
-Workspace { members: [".", "vendor/bpm"], toolchain: "0.0.19" }
+Workspace {
+    members: ["."]
+    toolchain: "0.0.19"
+    grants: [Grant { via: ["bpm", "tui"], caps: [.Env], allow_ffi: true }]
+}
