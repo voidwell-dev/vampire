@@ -143,3 +143,17 @@ test "terminal controls from process names stay inert in snapshots and process t
         }
     }
 }
+
+test "clicking the first visible row marks the displayed job at each header height" {
+    provide { Demo } {
+        for (w, h) in [(48u64, 12u64), (72, 18), (80, 24), (112, 23)] {
+            let s = State { demo: true }
+            reload(mut s, DEMO_UID, DEMO_PID)?
+            let g = terminal.new_grid(w, h)
+            draw(mut g, mut s)
+            let row = for y in 0..h { if terminal.cell_text(g, 3, y) == "○" { break y } } else { fail std.NotFound {} }
+            mouse(mut s, w, h, terminal.MOUSE_PRESS, 0, 3, row)
+            assert s.marks.len() == 1 && s.marks[0].pid == 18422
+        }
+    }
+}

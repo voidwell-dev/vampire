@@ -1,27 +1,40 @@
+<div align="center">
+
 # Vampire
 
-Find the process holding a port, inspect a forgotten dev server, or stop a headless browser from your terminal. Written in [Blood](https://github.com/anomalyco/blood).
+**See what's holding a port, and stop the dev servers you forgot about.**
+
+[Install](#install) · [Beetleblood](https://github.com/voidwell-dev/beetleblood) · [Coroner](https://github.com/voidwell-dev/coroner) · [Murmur](https://github.com/voidwell-dev/murmur)
 
 ![Vampire showing nine sample dev processes, four review flags and five TCP listeners](docs/vampire.png)
 
-## Build and run
+</div>
 
-Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and its [platform prerequisites](https://github.com/anomalyco/blood/tree/v0.0.19#get-started), then run the demo with sample data and signals disabled.
+```sh
+vampire 3000
+```
+
+Vampire is a terminal monitor for development processes, written in [Blood](https://github.com/anomalyco/blood). It shows each one's project, port, memory, age and family, and flags those worth a second look.
+
+## Install
+
+You need [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and its [build prerequisites](https://github.com/anomalyco/blood/tree/v0.0.19#get-started).
 
 ```sh
 git clone https://github.com/voidwell-dev/vampire.git
 cd vampire
 blood pkg fetch
 blood build -o ./vampire
-./vampire --demo
+cp vampire ~/.local/bin/
 ```
 
-Run `./vampire` to see your own processes. To use the shorter commands below from any directory, put the executable on your `PATH`.
+If `~/.local/bin` isn't on your `PATH`, copy it to a folder that is.
 
-## Usage
+Run `vampire --demo` to try the controls on made-up processes.
+
+## Use
 
 ```sh
-vampire --demo          # Explore the controls without sending any signals
 vampire                 # Watch your own development processes
 vampire 3000            # Find the owner of TCP port 3000
 vampire --review        # Start with jobs worth a second look

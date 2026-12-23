@@ -9,7 +9,7 @@ priv struct Cli {
     @cli.Command(help: "Print a JSON snapshot without command arguments") json: bool
     @cli.Command(help: "Show dev jobs with parent PID 1, age >= 8h or RSS >= 1 GiB") review: bool
     @cli.Command(help: "Show your TCP listeners, with other apps marked read only") ports: bool
-    @cli.Command(default: "", value_name: "TEXT", help: "Match tool, process, directory, PID or port") filter: str
+    @cli.Command(value_name: "TEXT", help: "Match tool, process, directory, PID or port") filter: Option<str>
     @cli.Command(help: "Explore a sample session with signals disabled") demo: bool
 }
 
@@ -31,7 +31,8 @@ priv fn project(j: Job) -> str {
 
 priv fn plain(s: State) -> str {
     let out = std.bytes.Bytes.new()
-    if s.demo { out.push_str("DEMO · sample processes only\n") }
+    if s.rows.is_empty() { return "${empty_text(s)}\n" }
+    if s.demo { out.push_str("Demo: these processes are made up\n") }
     let tool_width: u64 = 16
     let tcp_width: u64 = 8
     for i in s.rows {
@@ -55,7 +56,6 @@ priv fn plain(s: State) -> str {
         if !j.protected_reason.is_empty() { out.push_str(" · read only") }
         out.push_byte('\n')
     }
-    if s.rows.is_empty() { out.push_str("${empty_text(s)}\n") }
     std.text.from_utf8_lossy(out.view_of())
 }
 
@@ -69,7 +69,7 @@ priv fn run(c: Cli, uid: u32, own: u32) -> u8
 {
     let s = State {
         tab: if c.review { .Review } else if c.ports { .Ports } else { .Dev },
-        query: terminal.sanitize_visible(c.filter), demo: c.demo,
+        query: terminal.sanitize_visible(c.filter ?? ""), demo: c.demo,
         home: if c.demo { "/Users/demo" } else { terminal.sanitize_visible(std.sys.Env.var("HOME") ?? "") },
     }
     try { reload(mut s, uid, own)? } catch {
@@ -99,12 +99,16 @@ pub fn main() -> u8 {
         }
         if c.port is .Some(text) {
             let port = std.num.parse_u64(text) ?? 0
-            if port == 0 || port > 65535 || c.review || !c.filter.is_empty() {
-                std.sys.Stdio.eprintln("vampire: PORT must be 1–65535 and cannot be combined with --review or --filter")
+            if port == 0 || port > 65535 {
+                std.sys.Stdio.eprintln("vampire: \"${terminal.sanitize_visible(text)}\" isn't a port. Use a number from 1 to 65535")
+                return 2
+            }
+            if c.review || c.filter.is_some() {
+                std.sys.Stdio.eprintln("vampire: a port already filters the list, so drop --review or --filter")
                 return 2
             }
             c.ports = true
-            c.filter = ":$port"
+            c.filter = .Some(":$port")
         }
         if c.review && c.ports {
             std.sys.Stdio.eprintln("vampire: choose either --review or --ports")
